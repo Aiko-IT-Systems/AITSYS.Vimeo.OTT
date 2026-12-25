@@ -36,9 +36,7 @@ public static class ExtensionMethods
 	/// <returns>A seperate authenticated api client bound to <paramref name="customerHref" />.</returns>
 	public static VimeoOttClient GetClientForCustomer(this VimeoOttClient baseClient, string customerHref, string? clientIp = null)
 	{
-		var shadowConfig = baseClient.Configuration;
-		shadowConfig.VhxCustomer = customerHref;
-		shadowConfig.VhxClientIp = clientIp;
+		var shadowConfig = baseClient.Configuration.ForCustomer(customerHref, clientIp);
 		baseClient.Logger.LogDebug(LoggerEvents.Library, "Creating a new client bound to {customer}", customerHref);
 		return new(shadowConfig);
 	}

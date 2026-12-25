@@ -7,6 +7,7 @@ using Microsoft.Extensions.Logging;
 
 namespace AITSYS.Vimeo.Ott.Test;
 
+[Category("LiveVimeo")]
 public sealed class Tests
 {
 	public VimeoOttClient VimeoClient { get; set; }

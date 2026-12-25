@@ -25,6 +25,10 @@ public sealed class VimeoOttClient : IDisposable
 	/// </summary>
 	/// <param name="configuration">The configuration.</param>
 	public VimeoOttClient(VimeoOttConfiguration configuration)
+		: this(configuration, null)
+	{ }
+
+	internal VimeoOttClient(VimeoOttConfiguration configuration, HttpMessageHandler? handler)
 	{
 		this.Configuration = configuration;
 		this.ServiceProvider = this.Configuration.ServiceProvider;
@@ -69,7 +73,7 @@ public sealed class VimeoOttClient : IDisposable
 		if (this.Configuration.VhxCustomer is not null)
 			this.CustomerBound = true;
 
-		this.ApiClient = new(this);
+		this.ApiClient = new(this, handler);
 
 		this.Logger.LogInformation(LoggerEvents.Library, "{bound}VHX client is ready", this.CustomerBound ? "Customer bound " : "");
 	}

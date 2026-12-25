@@ -19,7 +19,8 @@ namespace AITSYS.Vimeo.Ott.Clients;
 ///     Represents a client for the Vimeo OTT API.
 /// </summary>
 /// <param name="client">The client.</param>
-internal sealed class VimeoOttApiClient(VimeoOttClient client)
+/// <param name="handler">An optional HTTP transport.</param>
+internal sealed class VimeoOttApiClient(VimeoOttClient client, HttpMessageHandler? handler)
 {
 	/// <summary>
 	///     Gets the client.
@@ -29,7 +30,7 @@ internal sealed class VimeoOttApiClient(VimeoOttClient client)
 	/// <summary>
 	///     Gets the rest client.
 	/// </summary>
-	internal RestClient RestClient { get; } = new(client);
+	internal RestClient RestClient { get; } = new(client, handler);
 
 	/// <summary>
 	///     Executes a rest request.

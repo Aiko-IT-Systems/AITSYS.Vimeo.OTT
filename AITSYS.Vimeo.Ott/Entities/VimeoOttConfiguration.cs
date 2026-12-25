@@ -34,6 +34,14 @@ public sealed class VimeoOttConfiguration
 		this.ServiceProvider = provider;
 	}
 
+	internal VimeoOttConfiguration ForCustomer(string customerHref, string? clientIp)
+	{
+		var config = (VimeoOttConfiguration)this.MemberwiseClone();
+		config.VhxCustomer = customerHref;
+		config.VhxClientIp = clientIp;
+		return config;
+	}
+
 	/// <summary>
 	///     Sets the customer href.
 	/// </summary>
@@ -82,7 +90,7 @@ public sealed class VimeoOttConfiguration
 	public IWebProxy? Proxy { internal get; init; } = null;
 
 	/// <summary>
-	///     <para>Sets the timeout for HTTP requests.</para>
+	///     <para>Sets the overall request timeout, including rate-limit waits and reading the response body.</para>
 	///     <para>Set to <see cref="System.Threading.Timeout.InfiniteTimeSpan" /> to disable timeouts.</para>
 	///     <para>Defaults to 20 seconds.</para>
 	/// </summary>

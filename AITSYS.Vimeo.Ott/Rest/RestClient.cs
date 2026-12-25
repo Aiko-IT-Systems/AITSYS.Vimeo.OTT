@@ -3,6 +3,7 @@
 using System.Collections.Concurrent;
 using System.Globalization;
 using System.Net;
+using System.Net.Http.Headers;
 using System.Reflection;
 using System.Text;
 
@@ -21,15 +22,27 @@ namespace AITSYS.Vimeo.Ott.Rest;
 /// </summary>
 internal sealed class RestClient : IDisposable
 {
+	private static readonly SocketsHttpHandler DirectTransport = new()
+	{
+		UseCookies = false,
+		UseProxy = false,
+		AutomaticDecompression = DecompressionMethods.Deflate | DecompressionMethods.GZip,
+		PooledConnectionLifetime = TimeSpan.FromMinutes(5)
+	};
+
+	private const int MaxRateLimitRetries = 2;
+	private readonly CancellationTokenSource _shutdown = new();
+	private readonly CancellationToken _shutdownToken;
+
 	/// <summary>
 	///     Gets the bucket cleanup delay.
 	/// </summary>
 	private readonly TimeSpan _bucketCleanupDelay = TimeSpan.FromSeconds(60);
 
 	/// <summary>
-	///     Gets the global rate limit event.
+	///     Gets the shared cooldown for this REST client.
 	/// </summary>
-	private readonly AsyncManualResetEvent _globalRateLimitEvent;
+	private long _globalRateLimitUntilUtcTicks;
 
 	/// <summary>
 	///     Gets the hashes to buckets.
@@ -59,17 +72,12 @@ internal sealed class RestClient : IDisposable
 	/// <summary>
 	///     Gets the bucket cleaner token source.
 	/// </summary>
-	private CancellationTokenSource? _bucketCleanerTokenSource;
+	private readonly Lock _cleanerGate = new();
 
 	/// <summary>
 	///     Gets whether the bucket cleaner is running.
 	/// </summary>
-	private volatile bool _cleanerRunning;
-
-	/// <summary>
-	///     Gets the cleaner task.
-	/// </summary>
-	private Task? _cleanerTask;
+	private bool _cleanerRunning;
 
 	/// <summary>
 	///     Gets whether the client is disposed.
@@ -80,23 +88,25 @@ internal sealed class RestClient : IDisposable
 	///     Initializes a new instance of the <see cref="RestClient" /> class.
 	/// </summary>
 	/// <param name="client">The client.</param>
-	internal RestClient(VimeoOttClient client)
+	/// <param name="handler">An optional HTTP transport.</param>
+	internal RestClient(VimeoOttClient client, HttpMessageHandler? handler = null)
 	{
-		var vimeoOtt = client;
-
-		this.Debug = vimeoOtt.Configuration.MinimumLogLevel is LogLevel.Trace;
-
+		this._shutdownToken = this._shutdown.Token;
+		this.Debug = client.Configuration.MinimumLogLevel is LogLevel.Trace;
 		this._logger = client.Logger;
 
-		var httphandler = new HttpClientHandler
-		{
-			UseCookies = false,
-			AutomaticDecompression = DecompressionMethods.Deflate | DecompressionMethods.GZip,
-			UseProxy = client.Configuration.Proxy != null,
-			Proxy = client.Configuration.Proxy
-		};
+		var disposeHandler = handler is not null || client.Configuration.Proxy is not null;
+		handler ??= client.Configuration.Proxy is null
+			? DirectTransport
+			: new HttpClientHandler
+			{
+				UseCookies = false,
+				AutomaticDecompression = DecompressionMethods.Deflate | DecompressionMethods.GZip,
+				UseProxy = true,
+				Proxy = client.Configuration.Proxy
+			};
 
-		this.HttpClient = new(httphandler)
+		this.HttpClient = new(handler, disposeHandler)
 		{
 			BaseAddress = new(Utilities.GetApiBaseUri()),
 			Timeout = client.Configuration.HttpTimeout
@@ -107,13 +117,12 @@ internal sealed class RestClient : IDisposable
 		if (client.Configuration.VhxCustomer is not null)
 			this.HttpClient.DefaultRequestHeaders.TryAddWithoutValidation("VHX-Customer", client.Configuration.VhxCustomer);
 		if (client.Configuration.VhxClientIp is not null)
-			this.HttpClient.DefaultRequestHeaders.TryAddWithoutValidation("VHX-Client-IP", client.Configuration.VhxCustomer);
+			this.HttpClient.DefaultRequestHeaders.TryAddWithoutValidation("VHX-Client-IP", client.Configuration.VhxClientIp);
 
 		this._routesToHashes = new();
 		this._hashesToBuckets = new();
 		this._requestQueue = new();
 
-		this._globalRateLimitEvent = new(true);
 		this._useResetAfter = client.Configuration.UseRelativeRatelimit;
 	}
 
@@ -136,23 +145,10 @@ internal sealed class RestClient : IDisposable
 
 		this._disposed = true;
 
-		this._globalRateLimitEvent.Reset();
+		this._shutdown.Cancel();
+		this._shutdown.Dispose();
 
-		if (this._bucketCleanerTokenSource?.IsCancellationRequested is false)
-		{
-			this._bucketCleanerTokenSource?.Cancel();
-			this._logger.LogDebug(LoggerEvents.RestCleaner, "Bucket cleaner task stopped.");
-		}
-
-		try
-		{
-			this._cleanerTask?.Dispose();
-			this._bucketCleanerTokenSource?.Dispose();
-			this.HttpClient.Dispose();
-		}
-		// ReSharper disable once EmptyGeneralCatchClause
-		catch
-		{ }
+		this.HttpClient.Dispose();
 
 		this._routesToHashes.Clear();
 		this._hashesToBuckets.Clear();
@@ -216,17 +212,15 @@ internal sealed class RestClient : IDisposable
 		if (!bucket.RouteHashes.Contains(bucketId))
 			bucket.RouteHashes.Add(bucketId);
 
-		_ = this._requestQueue.TryGetValue(bucketId, out var count);
+		this._requestQueue.AddOrUpdate(bucketId, 1, static (_, count) => count + 1);
 
-		this._requestQueue[bucketId] = Interlocked.Increment(ref count);
-
-		if (!this._cleanerRunning)
-		{
-			this._cleanerRunning = true;
-			this._bucketCleanerTokenSource = new();
-			this._cleanerTask = Task.Run(this.CleanupBucketsAsync, this._bucketCleanerTokenSource.Token);
-			this._logger.LogDebug(LoggerEvents.RestCleaner, "Bucket cleaner task started.");
-		}
+		lock (this._cleanerGate)
+			if (!this._cleanerRunning && !this._disposed)
+			{
+				this._cleanerRunning = true;
+				Task.Run(this.CleanupBucketsAsync)
+					.LogTaskFault(this._logger, LogLevel.Error, LoggerEvents.RestError, "Bucket cleanup failed");
+			}
 
 		url = CommonRegex.HttpRouteRegex().Replace(route, xm => rparams[xm.Groups[1].Value]);
 		return bucket;
@@ -236,102 +230,87 @@ internal sealed class RestClient : IDisposable
 	///     Executes the request.
 	/// </summary>
 	/// <param name="request">The request to be executed.</param>
-	public Task ExecuteRequestAsync(BaseRestRequest request)
-		=> request is null ? throw new ArgumentNullException(nameof(request)) : this.ExecuteRequestAsync(request, null, null);
-
-	/// <summary>
-	///     Executes the request.
-	///     This is to allow proper rescheduling of the first request from a bucket.
-	/// </summary>
-	/// <param name="request">The request to be executed.</param>
-	/// <param name="bucket">The bucket.</param>
-	/// <param name="ratelimitTcs">The ratelimit task completion source.</param>
-	private async Task ExecuteRequestAsync(BaseRestRequest request, RateLimitBucket? bucket, TaskCompletionSource<bool>? ratelimitTcs)
+	public async Task ExecuteRequestAsync(BaseRestRequest request)
 	{
-		ObjectDisposedException.ThrowIf(this._disposed, this);
-
-		HttpResponseMessage? res = null;
+		ArgumentNullException.ThrowIfNull(request);
+		using var deadline = CancellationTokenSource.CreateLinkedTokenSource(this._shutdownToken);
+		deadline.CancelAfter(this.HttpClient.Timeout);
+		var bucket = request.RateLimitBucket;
+		var queuedBucketId = bucket.BucketId;
+		TaskCompletionSource<bool>? probe = null;
 
 		try
 		{
-			await this._globalRateLimitEvent.WaitAsync().ConfigureAwait(false);
-
-			bucket ??= request.RateLimitBucket;
-
-			ratelimitTcs ??= await WaitForInitialRateLimit(bucket).ConfigureAwait(false);
-
-			if (ratelimitTcs == null)
+			await this.WaitForGlobalRateLimitAsync(deadline.Token).ConfigureAwait(false);
+			while (true)
 			{
+				probe = await WaitForInitialRateLimit(bucket, deadline.Token).ConfigureAwait(false);
+				if (probe is not null)
+					break;
+
 				var now = DateTimeOffset.UtcNow;
+				await bucket.TryResetLimitAsync(now).WaitAsync(deadline.Token).ConfigureAwait(false);
+				if (Interlocked.Decrement(ref bucket.RemainingInternal) >= 0)
+					break;
 
-				await bucket.TryResetLimitAsync(now).ConfigureAwait(false);
+				var reset = this._useResetAfter ? bucket.ResetAfterOffset : bucket.Reset;
+				var delay = reset - now;
+				if (delay < -TimeSpan.FromMinutes(1))
+					bucket.RemainingInternal = 1;
+				if (delay <= TimeSpan.Zero)
+					delay = TimeSpan.FromMilliseconds(100);
 
-				if (Interlocked.Decrement(ref bucket.RemainingInternal) < 0)
-				{
-					this._logger.LogWarning(LoggerEvents.RatelimitDiag, "Request for {bucket} is blocked. Url: {url}", bucket.ToString(), request.Url.AbsoluteUri);
-					var delay = bucket.Reset - now;
-					var resetDate = bucket.Reset;
-
-					if (this._useResetAfter)
-					{
-						delay = bucket.ResetAfter.Value;
-						resetDate = bucket.ResetAfterOffset;
-					}
-
-					if (delay < new TimeSpan(-TimeSpan.TicksPerMinute))
-					{
-						this._logger.LogError(LoggerEvents.RatelimitDiag, "Failed to retrieve ratelimits - giving up and allowing next request for bucket");
-						bucket.RemainingInternal = 1;
-					}
-
-					if (delay < TimeSpan.Zero)
-						delay = TimeSpan.FromMilliseconds(100);
-
-					this._logger.LogWarning(LoggerEvents.RatelimitPreemptive, "Preemptive ratelimit triggered - waiting until {0:yyyy-MM-dd HH:mm:ss zzz} ({1:c}).", resetDate, delay);
-					Task.Delay(delay)
-						.ContinueWith(_ => this.ExecuteRequestAsync(request, null, null))
-						.LogTaskFault(this._logger, LogLevel.Error, LoggerEvents.RestError, "Error while executing request");
-
-					return;
-				}
-
-				this._logger.LogDebug(LoggerEvents.RatelimitDiag, "Request for {bucket} is allowed. Url: {url}", bucket.ToString(), request.Url.AbsoluteUri);
+				this._logger.LogWarning(LoggerEvents.RatelimitPreemptive, "Rate limit reached; waiting until {Reset} ({Delay}).", reset, delay);
+				await Task.Delay(delay, deadline.Token).ConfigureAwait(false);
 			}
-			else
-				this._logger.LogDebug(LoggerEvents.RatelimitDiag, "Initial request for {bucket} is allowed. Url: {url}", bucket.ToString(), request.Url.AbsoluteUri);
 
-			var req = this.BuildRequest(request);
+			await this.SendRequestAsync(request, bucket, probe, deadline.Token).ConfigureAwait(false);
+		}
+		catch (Exception ex)
+		{
+			var failure = ex is OperationCanceledException && !this._shutdownToken.IsCancellationRequested && deadline.IsCancellationRequested
+				? new TimeoutException($"Vimeo OTT request exceeded the configured timeout of {this.HttpClient.Timeout}.", ex)
+				: ex;
+			this._logger.LogError(LoggerEvents.RestError, failure, "Vimeo OTT {Method} request on {Route} failed", request.Method, request.Route);
+			if (probe is not null && ReferenceEquals(bucket.LimitTestFinished, probe.Task))
+				this.FailInitialRateLimitTest(request, probe);
+			_ = request.TrySetFaulted(failure);
+		}
+		finally
+		{
+			if (queuedBucketId is not null && this._requestQueue.TryGetValue(queuedBucketId, out _))
+			{
+				var count = this._requestQueue.AddOrUpdate(queuedBucketId, 0, static (_, queued) => queued - 1);
+				if (count <= 0)
+					this._requestQueue.TryRemove(new KeyValuePair<string, int>(queuedBucketId, count));
+			}
+		}
+	}
+
+	private async Task SendRequestAsync(BaseRestRequest request, RateLimitBucket bucket, TaskCompletionSource<bool>? ratelimitTcs, CancellationToken token)
+	{
+		for (var retry = 0; ; retry++)
+		{
+			await this.WaitForGlobalRateLimitAsync(token).ConfigureAwait(false);
+			using var req = this.BuildRequest(request);
 
 			if (this.Debug && req.Content is not null)
-				this._logger.Log(LogLevel.Trace, LoggerEvents.RestTx, "Rest Request Content:\n{Content}", await req.Content.ReadAsStringAsync());
+				this._logger.Log(LogLevel.Trace, LoggerEvents.RestTx, "Rest Request Content:\n{Content}", await req.Content.ReadAsStringAsync(token).ConfigureAwait(false));
 
 			var response = new RestResponse();
-			try
+			using (var res = await this.HttpClient.SendAsync(req, HttpCompletionOption.ResponseContentRead, token).ConfigureAwait(false))
 			{
-				ObjectDisposedException.ThrowIf(this._disposed, this);
-
-				res = await this.HttpClient.SendAsync(req, HttpCompletionOption.ResponseContentRead, CancellationToken.None).ConfigureAwait(false);
-
-				var bts = await res.Content.ReadAsByteArrayAsync().ConfigureAwait(false);
-				var txt = Utilities.UTF8.GetString(bts, 0, bts.Length);
-
+				var txt = await res.Content.ReadAsStringAsync(token).ConfigureAwait(false);
 				if (this.Debug)
 					this._logger.Log(LogLevel.Trace, LoggerEvents.RestRx, "Rest Response Content: {Content}", txt);
 
-				// ReSharper disable once ConditionalAccessQualifierIsNonNullableAccordingToAPIContract
-				response.Headers = res.Headers?.ToDictionary(xh => xh.Key, xh => string.Join("\n", xh.Value), StringComparer.OrdinalIgnoreCase);
+				response.Headers = res.Headers.ToDictionary(xh => xh.Key, xh => string.Join("\n", xh.Value), StringComparer.OrdinalIgnoreCase);
 				response.Response = txt;
 				response.ResponseCode = res.StatusCode;
 			}
-			catch (HttpRequestException httpex)
-			{
-				this._logger.LogError(LoggerEvents.RestError, httpex, "Request to {0} triggered an HttpException", request.Url.AbsoluteUri);
-				request.SetFaulted(httpex);
-				this.FailInitialRateLimitTest(request, ratelimitTcs);
-				return;
-			}
 
-			this.UpdateBucket(request, response, ratelimitTcs);
+			if (response.ResponseCode is not HttpStatusCode.TooManyRequests)
+				this.UpdateBucket(request, response, ratelimitTcs);
 
 			Exception? ex = null;
 			switch (response.ResponseCode)
@@ -369,35 +348,29 @@ internal sealed class RestClient : IDisposable
 				case HttpStatusCode.TooManyRequests:
 					ex = new RateLimitException(request, response);
 
-					Handle429(response, out var wait, out var global);
-					if (wait is not null)
+					if (TryGetRetryDelay(response, out var delay, out var global))
 					{
 						if (global)
 						{
 							bucket.IsGlobal = true;
-							this._logger.LogError(LoggerEvents.RatelimitHit, "Global ratelimit hit, cooling down for {uri}", request.Url.AbsoluteUri);
-							try
-							{
-								this._globalRateLimitEvent.Reset();
-								await wait.ConfigureAwait(false);
-							}
-							finally
-							{
-								_ = this._globalRateLimitEvent.SetAsync();
-							}
+							var until = (DateTimeOffset.UtcNow + delay).UtcTicks;
+							long current;
+							do
+								current = Interlocked.Read(ref this._globalRateLimitUntilUtcTicks);
+							while (until > current && Interlocked.CompareExchange(ref this._globalRateLimitUntilUtcTicks, until, current) != current);
 						}
-						else
+
+						if (retry < MaxRateLimitRetries)
 						{
-							this._logger.LogError(LoggerEvents.RatelimitHit, "Ratelimit hit, requeuing request to {url}", request.Url.AbsoluteUri);
-							await wait.ConfigureAwait(false);
+							this._logger.LogWarning(LoggerEvents.RatelimitHit, "Vimeo OTT rate limit on {Route}; retrying after {Delay}", request.Route, delay);
+							if (!global)
+								await Task.Delay(delay, token).ConfigureAwait(false);
+							continue;
 						}
-
-						this.ExecuteRequestAsync(request, bucket, ratelimitTcs)
-							.LogTaskFault(this._logger, LogLevel.Error, LoggerEvents.RestError, "Error while retrying request");
-
-						return;
 					}
 
+					if (bucket.LimitTesting is not 0)
+						this.FailInitialRateLimitTest(request, ratelimitTcs);
 					break;
 
 				case HttpStatusCode.InternalServerError:
@@ -410,35 +383,14 @@ internal sealed class RestClient : IDisposable
 					break;
 			}
 
+			if (ex is null && (int)response.ResponseCode is < 200 or >= 300)
+				ex = new HttpRequestException($"Unexpected Vimeo OTT status {(int)response.ResponseCode}.", null, response.ResponseCode);
+
 			if (ex is not null)
 				request.SetFaulted(ex);
 			else
 				request.SetCompleted(response);
-		}
-		catch (Exception ex)
-		{
-			this._logger.LogError(LoggerEvents.RestError, ex, "Request to {0} triggered an exception", request.Url.AbsoluteUri);
-
-			if (bucket is not null && ratelimitTcs is not null && bucket.LimitTesting is not 0)
-				this.FailInitialRateLimitTest(request, ratelimitTcs);
-
-			if (!request.TrySetFaulted(ex))
-				throw;
-		}
-		finally
-		{
-			res?.Dispose();
-
-			if (bucket?.BucketId is not null)
-			{
-				_ = this._requestQueue.TryGetValue(bucket.BucketId, out var count);
-				this._requestQueue[bucket.BucketId] = Interlocked.Decrement(ref count);
-
-				if (count <= 0)
-					foreach (var r in bucket.RouteHashes)
-						if (this._requestQueue.ContainsKey(r))
-							_ = this._requestQueue.TryRemove(r, out _);
-			}
+			return;
 		}
 	}
 
@@ -474,26 +426,34 @@ internal sealed class RestClient : IDisposable
 	///     Waits for the initial rate limit.
 	/// </summary>
 	/// <param name="bucket">The bucket.</param>
-	private static async Task<TaskCompletionSource<bool>?> WaitForInitialRateLimit(RateLimitBucket bucket)
+	/// <param name="token">The request deadline.</param>
+	private static async Task<TaskCompletionSource<bool>?> WaitForInitialRateLimit(RateLimitBucket bucket, CancellationToken token)
 	{
 		while (!bucket.LimitValid)
 		{
+			token.ThrowIfCancellationRequested();
 			if (bucket.LimitTesting is 0)
 				if (Interlocked.CompareExchange(ref bucket.LimitTesting, 1, 0) is 0)
 				{
 					if (bucket.LimitValid)
+					{
+						bucket.LimitTesting = 0;
 						return null;
+					}
 
-					var ratelimitsTcs = new TaskCompletionSource<bool>();
+					var ratelimitsTcs = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
 					bucket.LimitTestFinished = ratelimitsTcs.Task;
 					return ratelimitsTcs;
 				}
 
 			Task? waitTask = null;
 			while (bucket.LimitTesting is not 0 && (waitTask = bucket.LimitTestFinished) is null)
+			{
+				token.ThrowIfCancellationRequested();
 				await Task.Yield();
+			}
 			if (waitTask is not null)
-				await waitTask.ConfigureAwait(false);
+				await waitTask.WaitAsync(token).ConfigureAwait(false);
 		}
 
 		return null;
@@ -532,30 +492,32 @@ internal sealed class RestClient : IDisposable
 		return req;
 	}
 
-	/// <summary>
-	///     Handles the HTTP 429 status.
-	/// </summary>
-	/// <param name="response">The response.</param>
-	/// <param name="waitTask">The wait task.</param>
-	/// <param name="global">If true, global.</param>
-	private static void Handle429(RestResponse response, out Task? waitTask, out bool global)
+	private async Task WaitForGlobalRateLimitAsync(CancellationToken token)
 	{
-		waitTask = null;
-		global = false;
-
-		if (response.Headers is null)
-			return;
-
-		var hs = response.Headers;
-
-		if (hs.TryGetValue(CommonHeaders.RETRY_AFTER, out var retryAfterRaw))
+		while (true)
 		{
-			var retryAfter = TimeSpan.FromSeconds(int.Parse(retryAfterRaw, CultureInfo.InvariantCulture));
-			waitTask = Task.Delay(retryAfter);
+			token.ThrowIfCancellationRequested();
+			var delay = TimeSpan.FromTicks(Interlocked.Read(ref this._globalRateLimitUntilUtcTicks) - DateTimeOffset.UtcNow.UtcTicks);
+			if (delay <= TimeSpan.Zero)
+				return;
+			await Task.Delay(delay, token).ConfigureAwait(false);
 		}
+	}
 
-		if (hs.TryGetValue(CommonHeaders.RATELIMIT_GLOBAL, out var isGlobal) && isGlobal.ToLowerInvariant() is "true")
-			global = true;
+	private static bool TryGetRetryDelay(RestResponse response, out TimeSpan delay, out bool global)
+	{
+		delay = TimeSpan.Zero;
+		global = false;
+		if (response.Headers is not { } headers
+			|| !headers.TryGetValue(CommonHeaders.RETRY_AFTER, out var raw)
+			|| !RetryConditionHeaderValue.TryParse(raw, out var retryAfter))
+			return false;
+
+		global = headers.TryGetValue(CommonHeaders.RATELIMIT_GLOBAL, out var scope) && string.Equals(scope, "true", StringComparison.OrdinalIgnoreCase);
+		delay = retryAfter.Delta ?? retryAfter.Date!.Value - DateTimeOffset.UtcNow;
+		if (delay < TimeSpan.FromMilliseconds(100))
+			delay = TimeSpan.FromMilliseconds(100);
+		return delay <= TimeSpan.FromMilliseconds(uint.MaxValue - 1);
 	}
 
 	/// <summary>
@@ -691,17 +653,20 @@ internal sealed class RestClient : IDisposable
 	/// </summary>
 	private async Task CleanupBucketsAsync()
 	{
-		while (!this._bucketCleanerTokenSource?.IsCancellationRequested ?? false)
+		while (!this._shutdownToken.IsCancellationRequested)
 		{
 			try
 			{
-				await Task.Delay(this._bucketCleanupDelay, this._bucketCleanerTokenSource!.Token).ConfigureAwait(false);
+				await Task.Delay(this._bucketCleanupDelay, this._shutdownToken).ConfigureAwait(false);
 			}
 			// ReSharper disable once EmptyGeneralCatchClause
-			catch
-			{ }
+			catch (OperationCanceledException)
+			{
+				break;
+			}
 
-			ObjectDisposedException.ThrowIf(this._disposed, this);
+			if (this._disposed)
+				break;
 
 			foreach (var key in this._requestQueue.Keys)
 			{
@@ -734,12 +699,13 @@ internal sealed class RestClient : IDisposable
 			if (removedBuckets > 0)
 				this._logger.LogDebug(LoggerEvents.RestCleaner, "Removed {0} unused bucket{1}: [{2}]", removedBuckets, removedBuckets > 1 ? "s" : string.Empty, bucketIdStrBuilder?.ToString().TrimEnd(',', ' '));
 
-			if (this._hashesToBuckets.IsEmpty)
-				break;
+			lock (this._cleanerGate)
+				if (this._hashesToBuckets.IsEmpty)
+				{
+					this._cleanerRunning = false;
+					return;
+				}
 		}
-
-		if (this._bucketCleanerTokenSource is not null && !this._bucketCleanerTokenSource.IsCancellationRequested)
-			await this._bucketCleanerTokenSource.CancelAsync();
 
 		this._cleanerRunning = false;
 		this._logger.LogDebug(LoggerEvents.RestCleaner, "Bucket cleaner task stopped.");
